@@ -1,0 +1,27 @@
+# Forgejo Actions (git.cscloud.dk): enhedstests ved hver push og PR (ogsaa Renovates).
+#
+# WHY (2026-11-17, Tor #21677): tests/*.test.ts (biblioteket, SEI-parseren, trim) fandtes, men repoet
+# havde ingen CI overhovedet - heller ikke security.yml, som nu er den samme som i resten af flaaden.
+# 11 af 27 tests springes over uden dashcam-filer (de ligger ikke i repoet); de 16 andre koerer.
+# Node 22 er seedet i runnerens read-only tool cache (imaget bygger paa 24, der ikke findes dér).
+name: unit-tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: npm ci --no-audit --no-fund
+      - run: npm test

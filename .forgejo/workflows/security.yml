@@ -1,0 +1,69 @@
+# Security alerts instead of Dependabot (the repo lives on Forgejo, git.cscloud.dk).
+# osv-scanner checks every lockfile in the repo (package-lock.json, requirements.txt, ...)
+# against osv.dev and keeps ONE open issue, "Sikkerhedsadvarser (osv-scanner)", with the
+# current table - updated on every push to main and every night; closed when clean.
+# The job itself stays green: the fix path is Renovate's security PRs
+# (osvVulnerabilityAlerts on Forgejo), not a red build.
+name: security
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+jobs:
+  osv-scanner:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: osv-scanner
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The official image, pulled once per runner host and then cached. Until 2026-11-09 the
+          # binary was downloaded from github.com/google/osv-scanner/releases on every run, and that
+          # URL answered 504 for hours (the releases-API fallback then hit the anonymous 60/h limit).
+          # docker create + cp, not -v: the host's docker cannot see the job container's files.
+          IMG=ghcr.io/google/osv-scanner:v2.7.0
+          docker pull -q "$IMG" >/dev/null || docker image inspect "$IMG" >/dev/null
+          cid=$(docker create "$IMG" scan source -r --format markdown /src)
+          docker cp . "$cid:/src"
+          rc=0
+          docker start -a "$cid" > /tmp/osv.md 2> /tmp/osv.err || rc=$?
+          docker rm -f "$cid" >/dev/null
+          # 0 = clean, 1 = vulnerabilities found, anything else = the scan itself failed.
+          [ "$rc" -le 1 ] || { cat /tmp/osv.md /tmp/osv.err; exit "$rc"; }
+          echo "rc=$rc" >> "$GITHUB_ENV"
+          cat /tmp/osv.md
+      - name: Opdater sikkerheds-issue
+        shell: bash
+        env:
+          TOKEN: ${{ github.token }}
+          API: ${{ github.server_url }}/api/v1/repos/${{ github.repository }}
+        run: |
+          set -euo pipefail
+          TITLE_PREFIX="Sikkerhedsadvarsler (osv-scanner)"
+          n=$(grep -c '^| https://osv.dev/' /tmp/osv.md || true)
+          num=$(curl -fsS -H "Authorization: token $TOKEN" "$API/issues?state=open&type=issues&q=osv-scanner&limit=50" \
+            | python3 -c 'import json,sys; t=sys.argv[1]; print(next((str(i["number"]) for i in json.load(sys.stdin) if i["title"].startswith(t)), ""))' "$TITLE_PREFIX")
+          if [ "$rc" = 0 ]; then
+            echo "ingen kendte sårbarheder"
+            [ -n "$num" ] && curl -fsS -X PATCH -H "Authorization: token $TOKEN" -H 'Content-Type: application/json' \
+              "$API/issues/$num" -d '{"state":"closed"}' >/dev/null && echo "issue #$num lukket"
+            exit 0
+          fi
+          python3 - "$TITLE_PREFIX: $n fund" "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_number }}" > /tmp/body.json <<'PY'
+          import json, sys
+          body = ("osv-scanner fandt kendte sårbarheder i lockfilerne. Renovate laver security-PR'er for dem, "
+                  "der kan rettes. Opdateres automatisk; lukkes når scanningen er ren.\n\n"
+                  "Seneste kørsel: " + sys.argv[2] + "\n\n" + open("/tmp/osv.md").read())
+          print(json.dumps({"title": sys.argv[1], "body": body}))
+          PY
+          if [ -n "$num" ]; then
+            curl -fsS -X PATCH -H "Authorization: token $TOKEN" -H 'Content-Type: application/json' "$API/issues/$num" -d @/tmp/body.json >/dev/null
+            echo "issue #$num opdateret ($n fund)"
+          else
+            curl -fsS -X POST -H "Authorization: token $TOKEN" -H 'Content-Type: application/json' "$API/issues" -d @/tmp/body.json \
+              | python3 -c 'import json,sys; print("issue #%s oprettet" % json.load(sys.stdin)["number"])'
+          fi
